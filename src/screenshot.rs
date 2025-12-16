@@ -1,6 +1,8 @@
 #![allow(dead_code, unused_variables)]
 
 use cosmic::cosmic_config::CosmicConfigEntry;
+#[cfg(feature = "xdg-portal")]
+use cosmic::dialog::file_chooser;
 use cosmic::iced::clipboard::mime::AsMimeTypes;
 use cosmic::iced::keyboard::{Key, key::Named};
 use cosmic::iced::{Limits, window};
@@ -225,7 +227,7 @@ impl Screenshot {
     }
 
     pub fn get_img_path(location: ImageSaveLocation) -> Option<PathBuf> {
-        let mut path = match location {
+        let mut path = match location.clone() {
             ImageSaveLocation::Pictures => {
                 dirs::picture_dir().or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
             }
@@ -233,7 +235,7 @@ impl Screenshot {
                 dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
             }
             ImageSaveLocation::Clipboard => None,
-            // ImageSaveLocation::Custom(path) => Some(path),
+            ImageSaveLocation::Custom(path) => Some(path),
         }?;
         let name = chrono::Local::now()
             .format("Screenshot_%Y-%m-%d_%H-%M-%S.png")
@@ -357,6 +359,8 @@ pub enum Msg {
     Choice(Choice),
     OutputChanged(WlOutput),
     WindowChosen(String, usize),
+    #[cfg(feature = "xdg-portal")]
+    CustomImageFinished(PathBuf),
     Location(usize),
 }
 
@@ -574,7 +578,7 @@ pub(crate) fn view(portal: &CosmicPortal, id: window::Id) -> cosmic::Element<'_,
             &args.toplevel_images,
             Msg::WindowChosen,
             &portal.location_options,
-            args.location as usize,
+            args.location.clone().into(),
             Msg::Location,
             theme.spacing,
             i as u128,
@@ -608,6 +612,8 @@ pub fn update_msg(portal: &mut CosmicPortal, msg: Msg) -> cosmic::Task<crate::ap
                 location,
                 ..
             } = args;
+
+            // log::debug!("Screenshot choice: {:?}", &portal.screenshot_args.as_ref().unwrap_or_default().location);
 
             let mut success = true;
             let image_path = Screenshot::get_img_path(location);
@@ -753,7 +759,7 @@ pub fn update_msg(portal: &mut CosmicPortal, msg: Msg) -> cosmic::Task<crate::ap
             cosmic::task::message(crate::app::Msg::ConfigSetScreenshot(
                 config::screenshot::Screenshot {
                     choice,
-                    ..portal.config.screenshot
+                    ..portal.config.screenshot.clone()
                 },
             ))
         }
@@ -786,29 +792,48 @@ pub fn update_msg(portal: &mut CosmicPortal, msg: Msg) -> cosmic::Task<crate::ap
         }
         Msg::Location(loc) => {
             if let Some(args) = portal.screenshot_args.as_mut() {
-                let loc = match loc {
-                    loc if loc == ImageSaveLocation::Clipboard as usize => {
-                        ImageSaveLocation::Clipboard
-                    }
-                    loc if loc == ImageSaveLocation::Pictures as usize => {
-                        ImageSaveLocation::Pictures
-                    }
-                    loc if loc == ImageSaveLocation::Documents as usize => {
-                        ImageSaveLocation::Documents
-                    }
-                    _ => args.location,
-                };
-                args.location = loc;
-                cosmic::task::message(crate::app::Msg::ConfigSetScreenshot(
+              log::debug!("Setting screenshot location to {:?}, {:?}", loc, ImageSaveLocation::from(loc));
+
+              #[cfg(feature = "xdg-portal")]
+              if ImageSaveLocation::from(loc) == ImageSaveLocation::Custom(PathBuf::new()) {
+                    log::debug!("Custom location selected, but not implemented yet.");
+                    return cosmic::task::future(async {
+                        let dialog_result = file_chooser::open::Dialog::new()
+                            .title("Screenshot Save Location")
+                            .accept_label("Select")
+                            .modal(false)
+                            .open_folder()
+                            .await
+                            .map(|response| response.url().to_owned());
+
+                        let message = Msg::CustomImageFinished(dialog_result);
+                        update_msg(portal, message);
+                    });
+
+               }
+
+                    cosmic::task::message(crate::app::Msg::ConfigSetScreenshot(
                     config::screenshot::Screenshot {
-                        save_location: loc,
+                        save_location: loc.into(),
                         choice: (&mut portal.config.screenshot.choice).into(),
                     },
                 ))
+               
+               
             } else {
                 log::error!("Failed to find screenshot Args for Location message.");
                 cosmic::Task::none()
             }
+        }
+        #[cfg(feature = "xdg-portal")]
+        Msg::CustomImageFinished(path) => {
+            log::debug!("Custom image path selected: {:?}", path);
+            cosmic::task::message(crate::app::Msg::ConfigSetScreenshot(
+                config::screenshot::Screenshot {
+                    save_location: ImageSaveLocation::Custom(path.into()),
+                    choice: (&mut portal.config.screenshot.choice).into(),
+                },
+            ))
         }
     }
 }
@@ -870,6 +895,7 @@ pub fn update_args(portal: &mut CosmicPortal, args: Args) -> cosmic::Task<crate:
         fl!("save-to", "clipboard"),
         fl!("save-to", "pictures"),
         fl!("save-to", "documents"),
+        fl!("save-to", "other"),
     ];
 
     if portal.screenshot_args.replace(args).is_none() {
